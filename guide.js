@@ -1,11 +1,5 @@
-const SUPABASE_URL = "https://bsnbazyinaagjbuwqsce.supabase.co";
-const SUPABASE_PUBLISHABLE_KEY = "sb_publishable_LtWTS47B0PkF2-axs5p4gw_IotLxbUJ";
-const TOKEN_KEY = "foxgamer_admin_token";
 const COLOMBIA_TIME_ZONE = "America/Bogota";
-
-function token() {
-  return localStorage.getItem(TOKEN_KEY) || "";
-}
+try { localStorage.removeItem("foxgamer_admin_token"); } catch {}
 
 function fmt(value) {
   if (!value) return "—";
@@ -62,6 +56,7 @@ function renderGuide(g) {
       <h2>Destinatario</h2>
       <div class="guide-doc-grid">
         <div><span>Cliente</span><strong>${esc(g.customer_name || "—")}</strong></div>
+        <div><span>Cédula</span><strong>${esc(g.customer_document || "No registrada")}</strong></div>
         <div><span>Teléfono</span><strong>${esc(g.customer_phone || "—")}</strong></div>
         <div class="wide"><span>Dirección</span><strong>${esc(g.address || "—")}</strong></div>
         <div><span>Ciudad</span><strong>${esc(g.city || "—")}</strong></div>
@@ -90,35 +85,19 @@ function renderGuide(g) {
 
 async function loadGuide() {
   const container = document.getElementById("guide-document");
-  if (!token()) {
-    container.innerHTML = '<div class="guide-document-error"><h2>Configura el acceso</h2><p>Abre primero el panel administrativo e ingresa el token.</p><a class="primary-btn" href="/admin">Ir al panel</a></div>';
-    return;
-  }
   try {
-    const response = await fetch(`${SUPABASE_URL}/rest/v1/rpc/admin_shipments`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "apikey": SUPABASE_PUBLISHABLE_KEY,
-        "authorization": `Bearer ${SUPABASE_PUBLISHABLE_KEY}`
-      },
-      body: JSON.stringify({
-        p_token: token(),
-        p_action: "list",
-        p_payload: {}
-      }),
+    const code = guideFromPath();
+    const response = await fetch(`/api/shipments?guide=${encodeURIComponent(code)}`, {
+      credentials: "same-origin",
       cache: "no-store"
     });
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      const message = data?.message === "not_authorized"
-        ? "El token no coincide con el acceso administrador"
-        : (data?.message || "No se pudo cargar la guía");
-      throw new Error(message);
+    if (response.status === 401) {
+      container.innerHTML = '<div class="guide-document-error"><h2>Inicia sesión</h2><p>Abre el panel administrativo e inicia sesión para ver este documento.</p><a class="primary-btn" href="/admin">Ir al panel</a></div>';
+      return;
     }
-    const code = guideFromPath();
-    const shipment = (data.shipments || []).find(item => String(item.guide || "").toUpperCase() === code);
-    if (!shipment) throw new Error("Guía no encontrada");
+    if (!response.ok || !data.shipment) throw new Error(data.error || "No se pudo cargar la guía");
+    const shipment = data.shipment;
     container.innerHTML = renderGuide(shipment);
     document.title = shipment.guide + " | FOX GAMER Entregas";
   } catch (error) {
