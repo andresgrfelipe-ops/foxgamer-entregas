@@ -7,6 +7,7 @@
   },
   "dependencies": {
     "@libsql/client": "latest",
-    "@netlify/blobs": "^11.1.15"
+    "@netlify/blobs": "^11.1.15",
+    "nodemailer": "^10.6.8"
   }
 }

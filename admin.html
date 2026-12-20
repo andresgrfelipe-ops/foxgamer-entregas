@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="theme-color" content="#0d1120" />
   <title>Administración | FOX GAMER Entregas</title>
-  <link rel="stylesheet" href="/styles.css?v=20261002-0720" />
+  <link rel="stylesheet" href="/styles.css?v=20261220-gmail" />
 </head>
 <body class="admin-shell admin-shell-pro">
   <header class="admin-header admin-header-pro">
@@ -127,6 +127,11 @@
                 <label for="customer_phone">Teléfono</label>
                 <input id="customer_phone" name="customer_phone" required />
               </div>
+              <div class="field full">
+                <label for="customer_email">Correo del cliente <span class="field-optional">(opcional)</span></label>
+                <input id="customer_email" name="customer_email" type="email" maxlength="254" inputmode="email" autocomplete="off" spellcheck="false" placeholder="cliente@correo.com" aria-describedby="customer_email_help" />
+                <small id="customer_email_help" class="field-help">Si registras un correo, el cliente recibirá un aviso automático cuando se cree la guía y cada vez que cambie su estado. Déjalo vacío si no quiere avisos. Solo se registra al crear la guía y nunca se muestra en el seguimiento público.</small>
+              </div>
               <div class="field">
                 <label for="customer_document">Cédula de ciudadanía</label>
                 <input id="customer_document" name="customer_document" inputmode="numeric" autocomplete="off" placeholder="Número de documento" />
@@ -173,6 +178,12 @@
         <article class="panel" id="configuracion">
           <h2>Configuración</h2>
           <p class="panel-subtitle">El panel muestra fechas y horas usando America/Bogota.</p>
+          <div id="gmail-connection" class="gmail-connection" hidden>
+            <h3>Avisos por correo (Gmail)</h3>
+            <p class="field-help">Los avisos al cliente se envían desde la cuenta de Gmail configurada como remitente en el servidor. La conexión solo pide permiso para <strong>enviar</strong> correos: no permite leer el buzón.</p>
+            <p id="gmail-status" class="gmail-status" aria-live="polite">Consultando el estado…</p>
+            <button id="gmail-connect-btn" class="primary-btn inline-btn" type="button" disabled>Conectar Gmail</button>
+          </div>
           <div class="actions">
             <button id="recover-guides-btn" class="primary-btn inline-btn" type="button">Recuperar guías antiguas</button>
             <div id="recovery-status" class="recovery-status" aria-live="polite"></div>
@@ -211,6 +222,6 @@
       <a class="admin-login-back" href="/">← Volver al seguimiento</a>
     </div>
   </div>
-  <script src="/admin.js?v=20261220-auth"></script>
+  <script src="/admin.js?v=20261220-gmail"></script>
 </body>
 </html>

@@ -185,7 +185,7 @@ test("authenticated admin operations work against mocked Supabase, preserving cu
 
   const patch = await shipments(req("PATCH", "/api/shipments", { cookie, body: { id: "abc-1", status: "En tránsito" } }), sb);
   assert.equal(patch.status, 200);
-  assert.ok(calls.some(c => c.method === "PATCH" && c.path === "shipments?id=eq.abc-1" && c.body.status === "En tránsito"));
+  assert.ok(calls.some(c => c.method === "PATCH" && c.path.startsWith("shipments?id=eq.abc-1&status=eq.") && c.body.status === "En tránsito"));
 
   const del = await shipments(req("DELETE", "/api/shipments", { cookie, body: { id: "abc-1" } }), sb);
   assert.equal(del.status, 200);
