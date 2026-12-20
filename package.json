@@ -6,6 +6,7 @@
     "dev": "netlify dev"
   },
   "dependencies": {
-    "@libsql/client": "latest"
+    "@libsql/client": "latest",
+    "@netlify/blobs": "^11.1.15"
   }
 }

@@ -1,12 +1,11 @@
-const SUPABASE_URL = "https://bsnbazyinaagjbuwqsce.supabase.co";
-const SUPABASE_PUBLISHABLE_KEY = "sb_publishable_LtWTS47B0PkF2-axs5p4gw_IotLxbUJ";
-const TOKEN_KEY = "foxgamer_admin_token";
-const ADMIN_USERNAME = "foxgamer";
+// Authentication is handled server-side with an HttpOnly session cookie.
+// The browser never stores the admin password or any database key.
+const LEGACY_TOKEN_KEY = "foxgamer_admin_token";
+try { localStorage.removeItem(LEGACY_TOKEN_KEY); } catch {}
 const COLOMBIA_TIME_ZONE = "America/Bogota";
 let allShipments = [];
 let activeFilter = "all";
 let searchQuery = "";
-let recoveryAttempted = false;
 
 function colombiaYear() {
   return new Intl.DateTimeFormat("en-US", {
@@ -53,8 +52,13 @@ function updateStats(shipments) {
   document.getElementById("stat-pending").textContent = Math.max(0, shipments.length - delivered);
 }
 
-function token() {
-  return localStorage.getItem(TOKEN_KEY) || "";
+function esc(value = "") {
+  return String(value ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#039;");
 }
 
 function notify(text) {
@@ -64,41 +68,22 @@ function notify(text) {
   setTimeout(() => toast.classList.remove("show"), 2200);
 }
 
-function headers() {
-  return {
-    "content-type": "application/json",
-    "x-admin-token": token()
-  };
-}
+class AuthError extends Error {}
 
-async function api(method = "GET", body) {
-  const action = method === "GET" ? "list" :
-    method === "POST" ? "create" :
-    method === "PATCH" ? "patch" :
-    method === "DELETE" ? "delete" : "list";
-
-  const response = await fetch(`${SUPABASE_URL}/rest/v1/rpc/admin_shipments`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "apikey": SUPABASE_PUBLISHABLE_KEY,
-      "authorization": `Bearer ${SUPABASE_PUBLISHABLE_KEY}`
-    },
-    body: JSON.stringify({
-      p_token: token(),
-      p_action: action,
-      p_payload: body || {}
-    }),
+async function api(method = "GET", body, query = "") {
+  const response = await fetch(`/api/shipments${query}`, {
+    method,
+    credentials: "same-origin",
+    headers: body ? { "content-type": "application/json" } : {},
+    body: body ? JSON.stringify(body) : undefined,
     cache: "no-store"
   });
-
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    const message = data?.message === "not_authorized"
-      ? "El token no coincide con el acceso administrador"
-      : (data?.message || data?.error || "Error al conectar con la base de datos");
-    throw new Error(message);
+  if (response.status === 401) {
+    showLogin("Tu sesión expiró. Inicia sesión nuevamente.");
+    throw new AuthError(data.error || "No autorizado");
   }
+  if (!response.ok) throw new Error(data.error || "Error al conectar con el servidor");
   return data;
 }
 
@@ -126,6 +111,7 @@ function filteredShipments() {
     g.guide,
     g.customer_name,
     g.customer_phone,
+    g.customer_document,
     g.product,
     g.address,
     g.city,
@@ -146,40 +132,20 @@ function renderList() {
     <article class="guide-row guide-row-pro">
       <div class="guide-main">
         <div class="guide-topline">
-          <h3>${g.guide}</h3>
-          <span class="shipment-status ${statusClass(g.status)}">${g.status || "Guía creada"}</span>
+          <h3>${esc(g.guide)}</h3>
+          <span class="shipment-status ${statusClass(g.status)}">${esc(g.status || "Guía creada")}</span>
         </div>
         <p class="guide-date">${formatColombiaDateTime(g.created_at || g.updated_at)}</p>
-        <p class="guide-customer"><strong>${g.customer_name || "Cliente"}</strong> · ${g.product || "Pedido FOX GAMER"}</p>
-        <p class="guide-location">${g.city || "Ciudad por confirmar"}${g.driver ? " · Mensajero: " + g.driver : ""}</p>
+        <p class="guide-customer"><strong>${esc(g.customer_name || "Cliente")}</strong>${g.customer_document ? " · CC " + esc(g.customer_document) : ""} · ${esc(g.product || "Pedido FOX GAMER")}</p>
+        <p class="guide-location">${esc(g.city || "Ciudad por confirmar")}${g.driver ? " · Mensajero: " + esc(g.driver) : ""}</p>
       </div>
       <div class="row-actions">
         <a class="guide-view-btn" href="/admin/documento/${encodeURIComponent(g.guide)}" title="Abrir guía">Ver guía</a>
-        <button class="icon-btn" data-action="advance" data-id="${g.id}" data-status="${g.status}" title="Avanzar estado">↻</button>
-        <button class="icon-btn" data-action="copy" data-guide="${g.guide}" title="Copiar guía">⧉</button>
-        <button class="icon-btn danger-icon" data-action="delete" data-id="${g.id}" title="Eliminar">⌫</button>
+        <button class="icon-btn" data-action="advance" data-id="${esc(g.id)}" data-status="${esc(g.status)}" title="Avanzar estado">↻</button>
+        <button class="icon-btn" data-action="copy" data-guide="${esc(g.guide)}" title="Copiar guía">⧉</button>
+        <button class="icon-btn danger-icon" data-action="delete" data-id="${esc(g.id)}" title="Eliminar">⌫</button>
       </div>
     </article>`).join("");
-}
-
-async function recoverLegacyGuides() {
-  if (recoveryAttempted) return false;
-  recoveryAttempted = true;
-  try {
-    notify("Buscando guías antiguas…");
-    const response = await fetch("/api/shipments?recover=legacy", {
-      method: "POST",
-      headers: headers(),
-      cache: "no-store"
-    });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error || data.reason || "No se pudieron recuperar");
-    notify(`Recuperadas ${data.shipments_imported ?? data.found ?? 0} guías`);
-    return true;
-  } catch (error) {
-    notify(error.message);
-    return false;
-  }
 }
 
 async function render() {
@@ -187,18 +153,11 @@ async function render() {
   try {
     const data = await api();
     allShipments = data.shipments || [];
-    if (!allShipments.length && !recoveryAttempted) {
-      const recovered = await recoverLegacyGuides();
-      if (recovered) {
-        const refreshed = await api();
-        allShipments = refreshed.shipments || [];
-      }
-    }
     updateStats(allShipments);
     renderList();
   } catch (error) {
     const message = String(error?.message || "Error");
-    const isAuth = /No autorizado|401/i.test(message);
+    const isAuth = error instanceof AuthError;
     list.innerHTML = '<div class="empty">' + (isAuth
       ? 'Acceso rechazado (401). Configura nuevamente el acceso del panel.'
       : 'No se pudieron cargar las guías: ' + message.replace(/[<>]/g, '')) + '</div>';
@@ -235,23 +194,24 @@ function hideLogin() {
 }
 
 async function validateStoredAccess() {
-  if (!token()) {
-    showLogin();
-    return false;
-  }
   try {
-    await api("GET");
-    hideLogin();
-    return true;
-  } catch (error) {
-    localStorage.removeItem(TOKEN_KEY);
-    showLogin("La sesión no es válida. Inicia sesión nuevamente.");
-    return false;
-  }
+    const response = await fetch("/api/admin/session", { credentials: "same-origin", cache: "no-store" });
+    const data = await response.json().catch(() => ({}));
+    if (response.ok && data.authenticated) {
+      hideLogin();
+      return true;
+    }
+  } catch {}
+  showLogin();
+  return false;
 }
 
-function logout() {
-  localStorage.removeItem(TOKEN_KEY);
+async function logout() {
+  try {
+    await fetch("/api/admin/session", { method: "DELETE", credentials: "same-origin" });
+  } catch {}
+  allShipments = [];
+  document.getElementById("guide-list").innerHTML = "";
   showLogin();
 }
 
@@ -267,13 +227,7 @@ document.getElementById("recover-guides-btn").addEventListener("click", async ()
   status.className = "recovery-status working";
   status.textContent = "Buscando la base histórica y preparando la importación…";
   try {
-    const response = await fetch("/api/shipments?recover=legacy", {
-      method: "POST",
-      headers: headers(),
-      cache: "no-store"
-    });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error || data.reason || "No se pudieron recuperar las guías");
+    const data = await api("POST", null, "?recover=legacy");
     const amount = data.shipments_imported ?? data.found ?? 0;
     status.className = "recovery-status success";
     status.textContent = `Recuperación completada: ${amount} guías recuperadas.`;
@@ -291,22 +245,29 @@ document.getElementById("recover-guides-btn").addEventListener("click", async ()
 
 document.getElementById("admin-login-form").addEventListener("submit", async (event) => {
   event.preventDefault();
-  const username = document.getElementById("admin-username").value.trim().toLowerCase();
+  const submit = event.currentTarget.querySelector("button[type=submit]");
+  const username = document.getElementById("admin-username").value.trim();
   const password = document.getElementById("admin-password").value;
-
-  if (username !== ADMIN_USERNAME) {
-    showLogin("Usuario o contraseña incorrectos.");
-    return;
-  }
-
-  localStorage.setItem(TOKEN_KEY, password);
+  submit.disabled = true;
   try {
-    await api("GET");
+    const response = await fetch("/api/admin/session", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ username, password }),
+      cache: "no-store"
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      showLogin(response.status === 401 ? "Usuario o contraseña incorrectos." : (data.error || "No se pudo iniciar sesión."));
+      return;
+    }
     hideLogin();
     await render();
-  } catch (error) {
-    localStorage.removeItem(TOKEN_KEY);
-    showLogin("Usuario o contraseña incorrectos.");
+  } catch {
+    showLogin("No se pudo conectar con el servidor.");
+  } finally {
+    submit.disabled = false;
   }
 });
 
