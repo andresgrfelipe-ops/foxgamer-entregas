@@ -68,6 +68,9 @@ function notify(text) {
   setTimeout(() => toast.classList.remove("show"), 2200);
 }
 
+// Same rule the server applies; the server validates again.
+const EMAIL_RE = /^[A-Za-z0-9.!#$%&*+\/=?^_`{|}~-]{1,64}@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$/;
+
 class AuthError extends Error {}
 
 async function api(method = "GET", body, query = "") {
@@ -120,6 +123,32 @@ function filteredShipments() {
   ].some(value => String(value || "").toLowerCase().includes(q)));
 }
 
+// Email notice state per guide (never the address). "Aceptado por Gmail" means Gmail took the
+// message for delivery; it does not confirm that the customer received or read it.
+const NOTICE_LABELS = {
+  pending: ["Aviso pendiente", "notice-open"],
+  sending: ["Enviando aviso", "notice-open"],
+  retrying: ["Aviso: reintento programado", "notice-open"],
+  accepted: ["Aviso aceptado por Gmail", "notice-ok"],
+  accepted_provider: ["Aviso aceptado por el proveedor", "notice-ok"],
+  failed: ["Aviso fallido", "notice-bad"],
+  uncertain: ["Aviso incierto · no se reenvió", "notice-warn"],
+  unknown: ["Aviso: estado desconocido", "notice-open"]
+};
+
+function noticeBadge(notice) {
+  if (!notice || typeof notice !== "object") return "";
+  const [label, cls] = NOTICE_LABELS[notice.latest] || NOTICE_LABELS.unknown;
+  const n = key => Math.max(0, Number(notice[key]) || 0);
+  const problems = n("failed") + n("uncertain");
+  const latestIsProblem = notice.latest === "failed" || notice.latest === "uncertain";
+  const extra = problems && !latestIsProblem ? ` · ${problems} con problema` : "";
+  const title = `${n("total")} aviso(s): ${n("accepted")} aceptado(s), ${n("open")} en curso, ${n("failed")} fallido(s), ${n("uncertain")} incierto(s). ` +
+    "Aceptado = Gmail recibió el mensaje para entregarlo; no confirma que el cliente lo haya recibido. " +
+    "Incierto = no se sabe si Gmail lo aceptó y no se reenvía automáticamente.";
+  return `<span class="notice-badge ${cls}${extra ? " notice-warn" : ""}" title="${esc(title)}">✉ ${esc(label + extra)}</span>`;
+}
+
 function renderList() {
   const list = document.getElementById("guide-list");
   const shipments = filteredShipments();
@@ -138,6 +167,7 @@ function renderList() {
         <p class="guide-date">${formatColombiaDateTime(g.created_at || g.updated_at)}</p>
         <p class="guide-customer"><strong>${esc(g.customer_name || "Cliente")}</strong>${g.customer_document ? " · CC " + esc(g.customer_document) : ""} · ${esc(g.product || "Pedido FOX GAMER")}</p>
         <p class="guide-location">${esc(g.city || "Ciudad por confirmar")}${g.driver ? " · Mensajero: " + esc(g.driver) : ""}</p>
+        ${noticeBadge(g.email_notice)}
       </div>
       <div class="row-actions">
         <a class="guide-view-btn" href="/admin/documento/${encodeURIComponent(g.guide)}" title="Abrir guía">Ver guía</a>
@@ -212,6 +242,7 @@ async function logout() {
   } catch {}
   allShipments = [];
   document.getElementById("guide-list").innerHTML = "";
+  document.getElementById("gmail-connection").hidden = true;
   showLogin();
 }
 
@@ -264,6 +295,7 @@ document.getElementById("admin-login-form").addEventListener("submit", async (ev
     }
     hideLogin();
     await render();
+    initGmail();
   } catch {
     showLogin("No se pudo conectar con el servidor.");
   } finally {
@@ -275,6 +307,8 @@ document.getElementById("new-guide-btn").addEventListener("click", () => {
   document.getElementById("new-guide-panel").scrollIntoView({ behavior: "smooth", block: "start" });
   document.getElementById("customer_name").focus({ preventScroll: true });
 });
+
+document.getElementById("customer_email").addEventListener("input", (event) => event.target.setCustomValidity(""));
 
 document.getElementById("guide-search").addEventListener("input", (event) => {
   searchQuery = event.target.value || "";
@@ -301,6 +335,19 @@ document.getElementById("guide-form").addEventListener("submit", async (event) =
   const values = Object.fromEntries(new FormData(form).entries());
   values.guide = String(values.guide || "").trim().toUpperCase();
   values.responsible = "Administración FOX GAMER";
+
+  const emailInput = document.getElementById("customer_email");
+  const email = String(values.customer_email || "").trim();
+  emailInput.setCustomValidity("");
+  const local = email.split("@")[0];
+  if (email && (email.length > 254 || !EMAIL_RE.test(email) || local.startsWith(".") || local.endsWith(".") || local.includes(".."))) {
+    emailInput.setCustomValidity("Correo no válido");
+    notify("Correo del cliente no válido. Revísalo o déjalo vacío.");
+    emailInput.focus();
+    return;
+  }
+  if (email) values.customer_email = email;
+  else delete values.customer_email;
 
   try {
     await api("POST", values);
@@ -340,8 +387,125 @@ document.getElementById("guide-list").addEventListener("click", async (event) =>
   }
 });
 
+// ---------------------------------------------------------------------------
+// Gmail connection (only shown after the admin session is confirmed)
+// ---------------------------------------------------------------------------
+
+const GMAIL_RESULTS = {
+  cancelado: ["Conexión cancelada: no se concedió el permiso en Google.", "warn"],
+  estado_invalido: ["La solicitud de conexión no es válida, ya se usó o expiró. Pulsa «Conectar Gmail» de nuevo.", "error"],
+  sin_codigo: ["Google no devolvió un código de autorización. Pulsa «Conectar Gmail» de nuevo.", "error"],
+  solo_produccion: ["La conexión con Gmail solo está disponible en el panel de producción.", "warn"],
+  sin_configurar: ["Falta configurar el cliente OAuth de Google en el servidor.", "error"],
+  error: ["Google devolvió un error. Pulsa «Conectar Gmail» de nuevo.", "error"]
+};
+
+const GMAIL_STATES = {
+  active: ["Gmail conectado con la cuenta remitente configurada.", "ok"],
+  none: ["Gmail aún no está conectado. Los avisos no se envían hasta conectarlo.", "warn"],
+  needs_reconnect: ["Google retiró o rechazó el acceso. Vuelve a conectar Gmail.", "error"],
+  account_mismatch: ["La conexión guardada es de otra cuenta distinta al remitente configurado. Vuelve a conectar Gmail con la cuenta correcta.", "error"],
+  unreadable: ["La conexión guardada no se puede usar (la clave del servidor cambió). Vuelve a conectar Gmail.", "error"],
+  unavailable: ["No se pudo consultar la conexión en este momento.", "warn"]
+};
+
+function setGmailStatus(text, tone = "") {
+  const el = document.getElementById("gmail-status");
+  el.textContent = text;
+  el.className = "gmail-status" + (tone ? " " + tone : "");
+}
+
+async function refreshGmailStatus(note) {
+  const box = document.getElementById("gmail-connection");
+  const button = document.getElementById("gmail-connect-btn");
+  box.hidden = false;
+  try {
+    const response = await fetch("/api/admin/gmail/status", { credentials: "same-origin", cache: "no-store" });
+    if (response.status === 401) { box.hidden = true; return; }
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error();
+    if (!data.production) {
+      button.disabled = true;
+      setGmailStatus("Vista previa: la conexión con Gmail y los envíos reales solo funcionan en https://entregasfoxgamer.co/admin.", "warn");
+      return;
+    }
+    if (!data.configured) {
+      button.disabled = true;
+      setGmailStatus("Falta configurar en el servidor GMAIL_CLIENT_ID, GMAIL_CLIENT_SECRET y SHIPMENT_EMAIL_FROM.", "error");
+      return;
+    }
+    button.disabled = false;
+    const [text, tone] = GMAIL_STATES[data.connection] || GMAIL_STATES.unavailable;
+    const extra = data.connection === "active" && !data.sending_enabled ? " Los envíos están desactivados (EMAIL_NOTIFICATIONS_ENABLED)." : "";
+    button.textContent = data.connection === "active" ? "Volver a conectar Gmail" : "Conectar Gmail";
+    setGmailStatus((note ? note + " " : "") + text + extra, note && tone === "ok" ? "ok" : tone);
+  } catch {
+    button.disabled = true;
+    setGmailStatus("No se pudo consultar el estado de Gmail.", "warn");
+  }
+}
+
+async function finishGmailIfReturning() {
+  const params = new URLSearchParams(location.search);
+  const result = params.get("gmail");
+  if (!result) return null;
+  history.replaceState(null, "", location.pathname + location.hash);
+  if (result !== "finalizar") {
+    const [text, tone] = GMAIL_RESULTS[result] || GMAIL_RESULTS.error;
+    setGmailStatus(text, tone);
+    notify(text);
+    return text;
+  }
+  setGmailStatus("Finalizando la conexión con Gmail…");
+  try {
+    const response = await fetch("/api/admin/gmail/finish", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+      cache: "no-store"
+    });
+    const data = await response.json().catch(() => ({}));
+    const text = response.ok ? "Gmail quedó conectado." : (data.error || "No se pudo completar la conexión con Gmail.");
+    notify(text);
+    return response.ok ? null : text;
+  } catch {
+    return "No se pudo completar la conexión con Gmail.";
+  }
+}
+
+document.getElementById("gmail-connect-btn").addEventListener("click", async () => {
+  const button = document.getElementById("gmail-connect-btn");
+  button.disabled = true;
+  setGmailStatus("Preparando la conexión segura con Google…");
+  try {
+    const response = await fetch("/api/admin/gmail/connect", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+      cache: "no-store"
+    });
+    const data = await response.json().catch(() => ({}));
+    if (response.status === 401) { showLogin("Tu sesión expiró. Inicia sesión nuevamente."); return; }
+    if (!response.ok || typeof data.url !== "string" || !data.url.startsWith("https://accounts.google.com/")) {
+      throw new Error(data.error || "No se pudo iniciar la conexión con Gmail.");
+    }
+    location.assign(data.url);
+  } catch (error) {
+    setGmailStatus(String(error.message || error), "error");
+    button.disabled = false;
+  }
+});
+
+async function initGmail() {
+  const problem = await finishGmailIfReturning();
+  await refreshGmailStatus();
+  if (problem) setGmailStatus(problem, "error");
+}
+
 updateColombiaClock();
 setInterval(updateColombiaClock, 1000);
 validateStoredAccess().then((ok) => {
-  if (ok) render();
+  if (ok) { render(); initGmail(); }
 });

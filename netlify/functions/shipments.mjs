@@ -2,12 +2,18 @@
 // Data lives in Supabase and is reached server-side with the service-role key,
 // which never leaves the server.
 import { adminConfig, getSession, isSameOrigin, json, readEnv } from "../lib/admin-auth.mjs";
+import { isUncertainError, normalizeCustomerEmail, sendShipmentNotice } from "../lib/shipment-email.mjs";
+import { redact, supabaseAuthHeaders } from "../lib/supabase.mjs";
 
 const DEFAULT_SUPABASE_URL = "https://bsnbazyinaagjbuwqsce.supabase.co";
 const STATUSES = ["Guía creada", "Recogido", "En centro logístico", "En tránsito", "En reparto", "Entregado", "Novedad"];
 const BASE_COLUMNS = "id,guide,customer_name,customer_phone,product,address,city,driver,status,delivery_window,created_at,updated_at";
 const GUIDE_RE = /^[A-Z0-9][A-Z0-9_-]{0,59}$/;
 const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// How long the response may wait for the notice when the runtime cannot keep working after
+// responding (context.waitUntil unavailable).
+export const NOTICE_WAIT_MS = 25_000;
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -35,8 +41,13 @@ function toIso(value) {
   return Number.isNaN(date.getTime()) ? null : date.toISOString();
 }
 
+function missingColumn(error, column) {
+  const msg = String(error?.message || "");
+  return msg.toLowerCase().includes(column) && /column|schema|exist/i.test(msg);
+}
+
 function missingDocumentColumn(error) {
-  return /customer_document/i.test(String(error?.message || "")) && /column|schema|exist/i.test(String(error?.message || ""));
+  return missingColumn(error, "customer_document");
 }
 
 export function createSupabase({ url, key, fetchImpl = fetch }) {
@@ -46,8 +57,7 @@ export function createSupabase({ url, key, fetchImpl = fetch }) {
       ...options,
       headers: {
         "content-type": "application/json",
-        apikey: key,
-        authorization: `Bearer ${key}`,
+        ...supabaseAuthHeaders(key),
         prefer: "return=representation",
         ...(options.headers || {})
       }
@@ -139,7 +149,7 @@ async function recoverLegacy(sb, env) {
         eventsImported = events.length;
       }
     } catch (error) {
-      console.error("Legacy events unavailable:", error?.message || error);
+      console.error("Legacy events unavailable:", redact(error?.message || error));
     }
   }
 
@@ -161,7 +171,61 @@ function validStatus(value, fallback) {
   return status;
 }
 
-export async function handleShipments(req, { config, sb, env }) {
+// Admin-facing notice state for each shipment, from its outbox rows. Only the state is exposed:
+// never the recipient, server replies or error text. "accepted" means Gmail accepted the
+// message for delivery, not that the customer received it.
+export function noticeState(row) {
+  const error = String(row?.last_error || "");
+  switch (row?.state) {
+    case "sent": return String(row.provider_id || "").startsWith("gmail") ? "accepted" : "accepted_provider";
+    case "pending": return Number(row.attempts) > 0 ? "retrying" : "pending";
+    case "sending": return "sending";
+    case "failed": return isUncertainError(error) ? "uncertain" : "failed";
+    default: return "unknown";
+  }
+}
+
+async function attachNotices(sb, shipments) {
+  const ids = (shipments || []).map(s => String(s.id)).filter(id => UUID_RE.test(id));
+  if (!ids.length) return shipments;
+  let rows;
+  try {
+    rows = await sb(`shipment_email_outbox?select=shipment_id,event_id,state,attempts,last_error,provider_id&shipment_id=in.(${ids.join(",")})&order=event_id.desc&limit=2000`, { signal: AbortSignal.timeout(4_000) });
+  } catch (error) {
+    console.warn("Notice states unavailable:", redact(error?.code || error?.upstreamStatus || "error"));
+    return shipments;
+  }
+  if (!Array.isArray(rows)) return shipments;
+  const byShipment = new Map();
+  for (const row of rows) {
+    const key = String(row.shipment_id);
+    if (!byShipment.has(key)) byShipment.set(key, []);
+    byShipment.get(key).push(row);
+  }
+  return shipments.map(s => {
+    const list = byShipment.get(String(s.id));
+    if (!list?.length) return s;
+    const states = list.map(noticeState);
+    return {
+      ...s,
+      email_notice: {
+        latest: states[0],
+        total: states.length,
+        accepted: states.filter(x => x === "accepted" || x === "accepted_provider").length,
+        open: states.filter(x => x === "pending" || x === "retrying" || x === "sending").length,
+        failed: states.filter(x => x === "failed").length,
+        uncertain: states.filter(x => x === "uncertain").length
+      }
+    };
+  });
+}
+
+export async function handleShipments(req, { config, sb, env, notify = () => {} }) {
+  // Starts the server-side send of the notice for an event that was just persisted. It must
+  // never affect the admin response.
+  const startNotice = (shipmentId, eventId) => {
+    try { notify(String(shipmentId), eventId); } catch {}
+  };
   const session = getSession(req, config);
   if (!session) return json(401, { error: "No autorizado. Inicia sesión nuevamente." });
   if (req.method !== "GET" && !isSameOrigin(req)) return json(403, { error: "Origen no permitido" });
@@ -180,11 +244,11 @@ export async function handleShipments(req, { config, sb, env }) {
     }
     try {
       const rows = await selectShipments(sb, "order=updated_at.desc&limit=200");
-      return json(200, { shipments: rows || [] });
+      return json(200, { shipments: await attachNotices(sb, rows || []) });
     } catch (primaryError) {
       const client = await legacyClient(env).catch(() => null);
       if (!client) throw primaryError;
-      console.error("Supabase read failed, using legacy LibSQL:", primaryError?.message);
+      console.error("Supabase read failed, using legacy LibSQL:", redact(primaryError?.message));
       const rs = await client.execute(
         `SELECT id, guide, customer_name, customer_phone, product, address, city, driver,
                 status, delivery_window, created_at, updated_at
@@ -218,22 +282,49 @@ export async function handleShipments(req, { config, sb, env }) {
       delivery_window: optional(body.delivery_window, 120, "delivery_window")
     };
     const note = optional(body.note, 1000, "note");
-
-    let created;
+    let customerEmail;
     try {
-      created = await sb("shipments", { method: "POST", body: JSON.stringify([{ ...row, customer_document: document }]) });
-    } catch (error) {
-      if (!missingDocumentColumn(error)) throw error;
-      console.warn("customer_document column missing in Supabase; saving guide without it");
-      created = await sb("shipments", { method: "POST", body: JSON.stringify([row]) });
+      customerEmail = normalizeCustomerEmail(body.customer_email);
+    } catch {
+      throw new HttpError(400, "Correo del cliente no válido. Revísalo o déjalo vacío.");
+    }
+
+    // The customer email is stored only here, at creation. It is never changed later.
+    const insertRow = { ...row, customer_document: document, customer_email: customerEmail };
+    let created;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        created = await sb("shipments", { method: "POST", body: JSON.stringify([insertRow]) });
+        break;
+      } catch (error) {
+        if (attempt < 2 && "customer_document" in insertRow && missingDocumentColumn(error)) {
+          console.warn("customer_document column missing in Supabase; saving guide without it");
+          delete insertRow.customer_document;
+          continue;
+        }
+        if (attempt < 2 && "customer_email" in insertRow && missingColumn(error, "customer_email")) {
+          if (insertRow.customer_email !== null) {
+            throw new HttpError(503, "La base de datos aún no admite el correo del cliente. Guarda la guía sin correo.");
+          }
+          delete insertRow.customer_email;
+          continue;
+        }
+        if (error?.code === "23514" && /customer_email/i.test(String(error?.message || ""))) {
+          throw new HttpError(400, "Correo del cliente no válido. Revísalo o déjalo vacío.");
+        }
+        throw error;
+      }
     }
     const shipment = created?.[0];
     if (!shipment) throw new Error("No se pudo crear la guía");
 
-    await sb("shipment_events", {
+    // Exactly one creation event, only after the shipment is persisted.
+    const events = await sb("shipment_events", {
       method: "POST",
       body: JSON.stringify([{ shipment_id: shipment.id, status: shipment.status, note, responsible }])
     });
+    // Notice right away, only for a guide created here with a stored customer email.
+    if (shipment.customer_email && events?.[0]?.id) startNotice(shipment.id, events[0].id);
     return json(201, { ok: true, id: shipment.id });
   }
 
@@ -241,18 +332,43 @@ export async function handleShipments(req, { config, sb, env }) {
     const id = String(body.id || "");
     if (!ID_RE.test(id)) return json(400, { error: "Faltan id o status" });
     const status = validStatus(body.status, "");
-    const patch = { status, updated_at: new Date().toISOString() };
+    const note = optional(body.note, 1000, "note");
+    // customer_email is intentionally not editable: notices go only to the address given at creation.
+    const patch = { updated_at: new Date().toISOString() };
     if (body.driver !== undefined) patch.driver = optional(body.driver, 120, "driver");
     if (body.delivery_window !== undefined) patch.delivery_window = optional(body.delivery_window, 120, "delivery_window");
 
-    const updated = await sb(`shipments?id=eq.${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(patch) });
-    if (Array.isArray(updated) && !updated.length) return json(404, { error: "Guía no encontrada" });
+    const current = await sb(`shipments?select=id,status&id=eq.${encodeURIComponent(id)}&limit=1`);
+    if (!Array.isArray(current) || !current.length) return json(404, { error: "Guía no encontrada" });
+    const previous = current[0].status ?? null;
+    const changed = previous !== status;
 
-    await sb("shipment_events", {
-      method: "POST",
-      body: JSON.stringify([{ shipment_id: id, status, note: optional(body.note, 1000, "note"), responsible }])
-    });
-    return json(200, { ok: true });
+    // A status change is applied only if the status is still the one just read, so two
+    // concurrent changes cannot both create an event.
+    let filter = `shipments?id=eq.${encodeURIComponent(id)}`;
+    if (changed) {
+      patch.status = status;
+      filter += previous === null ? "&status=is.null" : `&status=eq.${encodeURIComponent(previous)}`;
+    }
+    const updated = await sb(filter, { method: "PATCH", body: JSON.stringify(patch) });
+    if (Array.isArray(updated) && !updated.length) {
+      return changed
+        ? json(409, { error: "La guía cambió mientras la editabas. Recarga el panel e inténtalo de nuevo." })
+        : json(404, { error: "Guía no encontrada" });
+    }
+
+    // One event per real status change (including returning to an earlier status).
+    // Edits that keep the same status do not create events or notices.
+    if (changed) {
+      const events = await sb("shipment_events", {
+        method: "POST",
+        body: JSON.stringify([{ shipment_id: id, status, note, responsible }])
+      });
+      // Only real status changes reach here. The notice path sends only if the database queued
+      // a notice for this event (guides created with an email after the feature existed).
+      if (events?.[0]?.id) startNotice(id, events[0].id);
+    }
+    return json(200, { ok: true, status_changed: changed });
   }
 
   if (req.method === "DELETE") {
@@ -269,7 +385,7 @@ export async function handleShipments(req, { config, sb, env }) {
 export function errorResponse(error) {
   if (error instanceof HttpError) return json(error.status, { error: error.message });
   const msg = String(error?.message || error || "");
-  console.error("Shipments API error:", msg);
+  console.error("Shipments API error:", redact(msg));
   if (error?.code === "23505" || /duplicate|unique/i.test(msg)) return json(409, { error: "La guía ya existe" });
   if (error?.upstreamStatus === 401 || /invalid api key|jwt/i.test(msg)) {
     return json(502, { error: "La clave de servicio de Supabase configurada en el servidor no es válida" });
@@ -277,17 +393,44 @@ export function errorResponse(error) {
   return json(500, { error: "Error interno del sistema" });
 }
 
-export default async (req) => {
+// Runs the notice on the server after the response when the runtime supports it; otherwise
+// the response waits for it, bounded by NOTICE_WAIT_MS. Either way a failure never changes
+// the result of the save.
+export function noticeScheduler(context, { env = readEnv, send = sendShipmentNotice } = {}) {
+  const pending = [];
+  const notify = (shipmentId, eventId) => {
+    const task = Promise.resolve()
+      .then(() => send({ env, deployContext: context?.deploy?.context, published: context?.deploy?.published, shipmentId, eventId }))
+      .catch(() => {});
+    if (typeof context?.waitUntil === "function") {
+      try { context.waitUntil(task); return; } catch {}
+    }
+    pending.push(task);
+  };
+  const flush = async (waitMs = NOTICE_WAIT_MS) => {
+    if (!pending.length) return;
+    let timer;
+    await Promise.race([Promise.allSettled(pending), new Promise(r => { timer = setTimeout(r, waitMs); })]);
+    clearTimeout(timer);
+  };
+  return { notify, flush };
+}
+
+export default async (req, context) => {
+  const notices = noticeScheduler(context);
+  let response;
   try {
     const env = readEnv;
     const sb = createSupabase({
       url: (env("SUPABASE_URL") || DEFAULT_SUPABASE_URL).replace(/\/+$/, ""),
       key: env("SUPABASE_SERVICE_ROLE_KEY")
     });
-    return await handleShipments(req, { config: adminConfig(), sb, env });
+    response = await handleShipments(req, { config: adminConfig(), sb, env, notify: notices.notify });
   } catch (error) {
-    return errorResponse(error);
+    response = errorResponse(error);
   }
+  await notices.flush();
+  return response;
 };
 
 export const config = {
